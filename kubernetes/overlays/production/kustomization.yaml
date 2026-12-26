@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: production
+
+resources:
+  - namespace.yaml
+  - ../../base
+
+patches:
+  - path: replicas-patch.yaml
+
+configMapGenerator:
+  - name: devopsflow-config
+    behavior: merge
+    literals:
+      - APP_ENV=production
+      - DEMO_MODE=false
+      - LOG_LEVEL=info

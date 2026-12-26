@@ -1,0 +1,46 @@
+name: Manual Deployment Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target Kubernetes environment
+        required: true
+        type: choice
+        options: [staging, production]
+      deployment_name:
+        description: Deployment to roll back
+        required: true
+        default: backend
+        type: choice
+        options: [backend, frontend]
+      revision:
+        description: Optional revision number (leave empty for previous revision)
+        required: false
+        default: ""
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  rollback:
+    name: Execute Kubernetes Rollback
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.environment == 'production' && secrets.AWS_PROD_DEPLOY_ROLE_ARN || secrets.AWS_STAGING_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name devopsflow-${{ inputs.environment == 'production' && 'prod' || 'staging' }}-eks --region us-east-1
+      - name: Rollback Deployment & Verify Health
+        run: |
+          if [ -n "${{ inputs.revision }}" ]; then
+            kubectl rollout undo deployment/${{ inputs.deployment_name }} -n ${{ inputs.environment }} --to-revision=${{ inputs.revision }}
+          else
+            kubectl rollout undo deployment/${{ inputs.deployment_name }} -n ${{ inputs.environment }}
+          fi
+          kubectl rollout status deployment/${{ inputs.deployment_name }} -n ${{ inputs.environment }} --timeout=180s

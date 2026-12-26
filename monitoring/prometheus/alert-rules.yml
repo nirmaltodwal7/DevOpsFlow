@@ -1,0 +1,58 @@
+groups:
+  - name: devopsflow-sre-alerts
+    rules:
+      - alert: DevOpsFlowBackendDown
+        expr: up{job="devopsflow-backend"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DevOpsFlow backend is unreachable"
+          description: "Prometheus cannot scrape /metrics from devopsflow-backend for over 1 minute."
+
+      - alert: HighHttpErrorRate
+        expr: |
+          (
+            sum(rate(devopsflow_http_errors_total[5m]))
+            /
+            clamp_min(sum(rate(devopsflow_http_requests_total[5m])), 1)
+          ) > 0.05
+        for: 2m
+        labels:
+          severity: high
+        annotations:
+          summary: "High HTTP error rate (>5%)"
+          description: "More than 5% of API requests are returning 4xx/5xx responses."
+
+      - alert: HighApiLatencyP95
+        expr: |
+          histogram_quantile(0.95, sum(rate(devopsflow_http_request_duration_seconds_bucket[5m])) by (le)) > 0.5
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Increased API p95 latency (>500ms)"
+
+      - alert: HighMemoryUsage
+        expr: process_resident_memory_bytes > 400000000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High backend resident memory usage (>400MB)"
+
+      - alert: HighCpuUsage
+        expr: rate(devopsflow_process_cpu_seconds_total[2m]) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High backend CPU utilization (>80%)"
+
+      - alert: KubernetesPodCrashLooping
+        expr: rate(kube_pod_container_status_restarts_total[15m]) > 0
+        for: 2m
+        labels:
+          severity: high
+        annotations:
+          summary: "Kubernetes pod restarting frequently"

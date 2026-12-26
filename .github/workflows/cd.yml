@@ -1,0 +1,100 @@
+name: Continuous Deployment
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  IMAGE_TAG: sha-${{ github.sha }}
+
+jobs:
+  build-and-push-ecr:
+    name: Build & Push Immutable Images to ECR
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ env.IMAGE_TAG }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_STAGING_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build & Push Backend & Frontend
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          docker build -t $ECR_REGISTRY/devopsflow/backend:$IMAGE_TAG ./backend
+          docker push $ECR_REGISTRY/devopsflow/backend:$IMAGE_TAG
+          docker build -t $ECR_REGISTRY/devopsflow/frontend:$IMAGE_TAG ./frontend
+          docker push $ECR_REGISTRY/devopsflow/frontend:$IMAGE_TAG
+
+  deploy-staging:
+    name: Deploy to Staging (EKS)
+    needs: build-and-push-ecr
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_STAGING_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Update kubeconfig for Staging EKS
+        run: aws eks update-kubeconfig --name devopsflow-staging-eks --region ${{ env.AWS_REGION }}
+      - name: Deploy with Kustomize & Verify Rollout
+        run: |
+          kubectl apply -k kubernetes/overlays/staging
+          kubectl set image deployment/backend backend=${{ vars.ECR_REGISTRY }}/devopsflow/backend:${{ needs.build-and-push-ecr.outputs.image_tag }} -n staging
+          kubectl set image deployment/frontend frontend=${{ vars.ECR_REGISTRY }}/devopsflow/frontend:${{ needs.build-and-push-ecr.outputs.image_tag }} -n staging
+          if ! kubectl rollout status deployment/backend -n staging --timeout=180s; then
+            echo "Staging backend rollout failed — triggering automatic rollback!"
+            kubectl rollout undo deployment/backend -n staging
+            exit 1
+          fi
+          kubectl rollout status deployment/frontend -n staging --timeout=180s
+      - name: Run Automated Smoke Tests
+        run: ./scripts/smoke-test.sh "${{ vars.STAGING_BASE_URL }}"
+
+  deploy-production:
+    name: Deploy to Production (EKS - Manual Approval)
+    needs: [build-and-push-ecr, deploy-staging]
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PROD_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Update kubeconfig for Production EKS
+        run: aws eks update-kubeconfig --name devopsflow-prod-eks --region ${{ env.AWS_REGION }}
+      - name: Deploy Same Validated Image & Verify Rollout
+        run: |
+          kubectl apply -k kubernetes/overlays/production
+          kubectl set image deployment/backend backend=${{ vars.ECR_REGISTRY }}/devopsflow/backend:${{ needs.build-and-push-ecr.outputs.image_tag }} -n production
+          kubectl set image deployment/frontend frontend=${{ vars.ECR_REGISTRY }}/devopsflow/frontend:${{ needs.build-and-push-ecr.outputs.image_tag }} -n production
+          if ! kubectl rollout status deployment/backend -n production --timeout=240s; then
+            echo "Production backend rollout failed — triggering automatic rollback!"
+            kubectl rollout undo deployment/backend -n production
+            kubectl rollout status deployment/backend -n production --timeout=180s
+            exit 1
+          fi
+          kubectl rollout status deployment/frontend -n production --timeout=240s
+      - name: Verify Production Health
+        run: ./scripts/smoke-test.sh "${{ vars.PROD_BASE_URL }}"
